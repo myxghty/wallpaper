@@ -1,0 +1,1096 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Scenery Wallpaper</title>
+<style>
+  html,body{margin:0;height:100%;overflow:hidden;background:#222}
+  canvas{position:fixed;inset:0;width:100vw;height:100vh;display:block}
+  #hot{position:fixed;right:0;bottom:0;width:260px;height:220px;z-index:2}
+  #menu{position:fixed;right:18px;bottom:18px;z-index:3;display:grid;gap:10px;padding:14px;width:230px;
+    border-radius:14px;background:rgba(20,20,24,.72);color:#eee;font:14px/1.3 system-ui,sans-serif;
+    opacity:0;transform:translateY(8px);transition:opacity .3s,transform .3s;pointer-events:none}
+  #hot:hover + #menu,#menu:hover{opacity:1;transform:none;pointer-events:auto}
+  #menu label{display:grid;gap:4px;font-size:12px;opacity:.85}
+  #menu select,#menu button{font:inherit;padding:7px 9px;border-radius:8px;border:0}
+  #menu .row{display:flex;gap:6px}
+  #menu button{flex:1;cursor:pointer;background:#f2f2f2;color:#111}
+  #menu .check{display:flex;align-items:center;gap:6px;font-size:13px;opacity:1}
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hot"></div>
+<div id="menu">
+  <label>Scene <select id="scene"></select></label>
+  <div class="row"><button id="again">New view</button><button id="colours">Colours</button></div>
+  <label class="check"><input type="checkbox" id="auto"> New scene every 15 min</label>
+  <button id="save">Save still</button>
+</div>
+
+<script>
+{
+const $ = id => document.getElementById(id);
+const cv = $('c'), ctx = cv.getContext('2d');
+let W, H, DPR;
+
+// ---------------- helpers ----------------
+let seed = 1;
+const rand = () => { seed = (seed * 16807) % 2147483647; return seed / 2147483647; };
+const R = (a, b) => a + rand() * (b - a);
+const hex = h => [1, 3, 5].map(i => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, t) => { const x = hex(a), y = hex(b);
+  return '#' + x.map((v, i) => Math.round(v + (y[i] - v) * t).toString(16).padStart(2, '0')).join(''); };
+const rgba = (h, a) => { const c = hex(h); return `rgba(${c[0]},${c[1]},${c[2]},${a})`; };
+const layer = () => { const c = document.createElement('canvas'); c.width = W * DPR; c.height = H * DPR;
+  const x = c.getContext('2d'); x.setTransform(DPR, 0, 0, DPR, 0, 0); return [c, x]; };
+
+// smooth 1D noise (value noise with cosine blend), plus layered "fbm"
+function noise1(s) {
+  const tbl = Array.from({length: 256}, () => rand());
+  return x => { const i = Math.floor(x), f = x - i, u = (1 - Math.cos(f * Math.PI)) / 2;
+    return tbl[i & 255] * (1 - u) + tbl[(i + 1) & 255] * u; };
+}
+function fbm(n, x, oct = 4) { let v = 0, a = .5, f = 1; for (let i = 0; i < oct; i++) { v += n(x * f) * a; a /= 2; f *= 2.1; } return v; }
+
+function sky(x, top, bottom, horizon = 1) {
+  const g = x.createLinearGradient(0, 0, 0, H * horizon);
+  g.addColorStop(0, top); g.addColorStop(1, bottom);
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+}
+function sun(x, cx, cy, r, col, glow) {
+  const g = x.createRadialGradient(cx, cy, r * .5, cx, cy, r * 4);
+  g.addColorStop(0, rgba(glow, .45)); g.addColorStop(1, rgba(glow, 0));
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  x.fillStyle = col; x.beginPath(); x.arc(cx, cy, r, 0, 7); x.fill();
+}
+// fill below a curve y = f(x)
+function ridge(x, f, col, step = 4) {
+  x.fillStyle = col; x.beginPath(); x.moveTo(0, H);
+  for (let px = 0; px <= W + step; px += step) x.lineTo(px, f(px));
+  x.lineTo(W, H); x.closePath(); x.fill();
+}
+
+// ---------------- moving bits shared by scenes ----------------
+function makeClouds(n, yMin, yMax, col, alpha) {
+  return Array.from({length: n}, () => ({x: R(0, W), y: R(yMin, yMax) * H, w: R(.08, .2) * W,
+    h: R(.012, .025) * H, v: R(4, 10), col, a: alpha * R(.6, 1)}));
+}
+function drawClouds(clouds, dt) {
+  for (const c of clouds) {
+    c.x += c.v * dt; if (c.x - c.w > W) c.x = -c.w;
+    ctx.fillStyle = rgba(c.col, c.a);
+    ctx.beginPath(); ctx.roundRect(c.x - c.w / 2, c.y - c.h / 2, c.w, c.h, c.h / 2); ctx.fill();
+    ctx.beginPath(); ctx.roundRect(c.x - c.w * .3, c.y - c.h * 1.1, c.w * .45, c.h, c.h / 2); ctx.fill();
+  }
+}
+function makeBirds() { return {list: [], next: R(4, 12)}; }
+function drawBirds(b, dt, t, col, yMax = .45) {
+  b.next -= dt;
+  if (b.next <= 0) {                                   // a small flock crosses now and then
+    const y = R(.12, yMax) * H, dir = rand() < .5 ? 1 : -1, n = 2 + Math.floor(R(0, 4));
+    for (let i = 0; i < n; i++)
+      b.list.push({x: dir > 0 ? -40 - i * 26 : W + 40 + i * 26, y: y + R(-18, 18), v: dir * R(38, 55), s: R(5, 8), ph: R(0, 6)});
+    b.next = R(18, 40);
+  }
+  ctx.strokeStyle = col; ctx.lineWidth = 1.6; ctx.lineCap = 'round';
+  b.list = b.list.filter(p => p.x > -80 && p.x < W + 80);
+  for (const p of b.list) {
+    p.x += p.v * dt; p.y += Math.sin(t * .8 + p.ph) * .1;
+    const f = Math.sin(t * 7 + p.ph) * p.s * .6;       // wing flap
+    ctx.beginPath(); ctx.moveTo(p.x - p.s, p.y - f); ctx.quadraticCurveTo(p.x - p.s * .4, p.y - f * .2, p.x, p.y);
+    ctx.quadraticCurveTo(p.x + p.s * .4, p.y - f * .2, p.x + p.s, p.y - f); ctx.stroke();
+  }
+}
+
+
+// ---------------- trees & particles for the forest scenes ----------------
+function pineRow(l, ground, col, size, gap, snow) {
+  for (let x = R(-20, 0); x < W + 20; x += size * R(gap * .6, gap * 1.2)) {
+    const h = size * R(.7, 1.3), w = h * .38, y = ground(x) + 4;
+    l.fillStyle = col; l.beginPath();
+    for (let k = 0; k < 3; k++) {
+      const ty = y - h * (k * .3), tw = w * (1 - k * .25);
+      l.moveTo(x - tw, ty - h * .1); l.lineTo(x, ty - h * .55); l.lineTo(x + tw, ty - h * .1);
+    }
+    l.fill();
+    if (snow) {                                   // snow resting on each tier
+      l.fillStyle = snow; l.beginPath();
+      for (let k = 0; k < 3; k++) {
+        const ty = y - h * (k * .3), tw = w * (1 - k * .25);
+        l.moveTo(x, ty - h * .55); l.lineTo(x + tw * .45, ty - h * .34);
+        l.quadraticCurveTo(x, ty - h * .3, x - tw * .45, ty - h * .34); l.closePath();
+      }
+      l.fill();
+    }
+  }
+}
+function roundRow(l, ground, cols, size, gap) {      // leafy trees: clusters of circles on a trunk
+  for (let x = R(-30, 0); x < W + 30; x += size * R(gap * .6, gap * 1.1)) {
+    const h = size * R(.8, 1.3), y = ground(x) + 4, r = h * .32;
+    l.fillStyle = cols[0]; l.fillRect(x - r * .09, y - h * .55, r * .18, h * .55);
+    l.fillStyle = cols[Math.floor(rand() * cols.length)];
+    l.beginPath();
+    for (let k = 0; k < 4; k++) l.arc(x + R(-.5, .5) * r, y - h * .62 + R(-.4, .3) * r, r * R(.6, .9), 0, 7);
+    l.fill();
+  }
+}
+function makeFlakes(n, kind) {
+  return Array.from({length: n}, () => ({x: R(0, W), y: R(0, H), r: R(.8, 2.6), v: R(14, 40), sw: R(.4, 1.4), ph: R(0, 6),
+    rot: R(0, 6), kind}));
+}
+function drawFlakes(list, dt, t, cols) {
+  for (const f of list) {
+    f.y += f.v * dt * (f.kind === 'leaf' ? .8 : 1); f.x += Math.sin(t * f.sw + f.ph) * (f.kind === 'leaf' ? 30 : 12) * dt;
+    if (f.y > H + 10) { f.y = -10; f.x = R(0, W); }
+    if (f.kind === 'leaf') {
+      ctx.save(); ctx.translate(f.x, f.y); ctx.rotate(f.rot + t * f.sw);
+      ctx.fillStyle = cols[Math.floor(f.ph) % cols.length];
+      ctx.beginPath(); ctx.ellipse(0, 0, f.r * 2.6, f.r * 1.2, 0, 0, 7); ctx.fill(); ctx.restore();
+    } else {
+      ctx.fillStyle = 'rgba(255,255,255,.85)'; ctx.beginPath(); ctx.arc(f.x, f.y, f.r, 0, 7); ctx.fill();
+    }
+  }
+}
+function makeFireflies(n) {
+  return Array.from({length: n}, () => ({x: R(0, W), y: R(.55, .95) * H, a: R(0, 6), v: R(8, 22), ph: R(0, 6), sp: R(.6, 1.6)}));
+}
+function drawFireflies(list, dt, t, col) {
+  for (const f of list) {
+    f.a += Math.sin(t * .7 + f.ph) * dt;              // wander
+    f.x += Math.cos(f.a) * f.v * dt; f.y += Math.sin(f.a) * f.v * dt * .6;
+    if (f.x < -20) f.x = W + 20; if (f.x > W + 20) f.x = -20;
+    if (f.y < H * .45) f.a = Math.PI / 2; if (f.y > H) f.a = -Math.PI / 2;
+    const glow = Math.max(0, Math.sin(t * f.sp + f.ph));
+    if (glow < .05) continue;
+    const g = ctx.createRadialGradient(f.x, f.y, 0, f.x, f.y, 14);
+    g.addColorStop(0, rgba(col, .9 * glow)); g.addColorStop(1, rgba(col, 0));
+    ctx.fillStyle = g; ctx.fillRect(f.x - 14, f.y - 14, 28, 28);
+  }
+}
+
+
+// ---------------- night sky helpers ----------------
+function nightSky(x, top = .7, milky = false) {        // static stars (and optional milky way) painted into a layer
+  for (let i = 0; i < 260; i++) {
+    const sx = R(0, W), sy = R(0, top) * H;
+    x.fillStyle = `rgba(255,255,255,${R(.25, .9)})`; x.fillRect(sx, sy, R(.6, 1.7), R(.6, 1.7));
+  }
+  if (milky) {                                          // a soft diagonal band dense with tiny stars
+    x.save(); x.translate(W * .5, H * .3); x.rotate(-.45);
+    const g = x.createLinearGradient(0, -H * .12, 0, H * .12);
+    g.addColorStop(0, 'rgba(255,255,255,0)'); g.addColorStop(.5, 'rgba(220,210,255,.13)'); g.addColorStop(1, 'rgba(255,255,255,0)');
+    x.fillStyle = g; x.fillRect(-W, -H * .12, W * 2, H * .24);
+    for (let i = 0; i < 900; i++) {
+      const d = (rand() + rand() + rand() - 1.5) / 1.5;
+      x.fillStyle = `rgba(255,255,255,${R(.15, .7)})`; x.fillRect(R(-W, W), d * H * .1, R(.5, 1.3), R(.5, 1.3));
+    }
+    x.restore();
+  }
+}
+function moon(x, mx, my, mr, col, crescent) {
+  const g = x.createRadialGradient(mx, my, mr, mx, my, mr * 5);
+  g.addColorStop(0, rgba(col, .2)); g.addColorStop(1, rgba(col, 0));
+  x.fillStyle = g; x.fillRect(0, 0, W, H);
+  const [mc, m] = layer();
+  m.fillStyle = col; m.beginPath(); m.arc(mx, my, mr, 0, 7); m.fill();
+  if (crescent) { m.globalCompositeOperation = 'destination-out'; m.beginPath(); m.arc(mx + mr * .45, my - mr * .25, mr * .9, 0, 7); m.fill(); }
+  x.drawImage(mc, 0, 0, W, H);
+}
+function makeTwinkles(n, top) { return Array.from({length: n}, () => ({x: R(0, W), y: R(0, top) * H, s: R(.6, 1.6), ph: R(0, 6), sp: R(.5, 2)})); }
+function drawTwinkles(list, t) {
+  ctx.fillStyle = '#ffffff';
+  for (const st of list) { ctx.globalAlpha = .2 + .8 * (.5 + .5 * Math.sin(t * st.sp + st.ph)); ctx.fillRect(st.x, st.y, st.s, st.s); }
+  ctx.globalAlpha = 1;
+}
+
+// ---------------- river helper (winding river from the horizon to the viewer) ----------------
+function riverShape(hz) {
+  const ph = R(0, 6), amp = W * R(.12, .22), cx = W * R(.35, .65), f = R(2.5, 4);
+  const at = u => {                                      // u: 0 = horizon, 1 = bottom of screen
+    const y = H * hz + (H - H * hz) * u ** 1.3;
+    const x = cx + Math.sin(u * f + ph) * amp * u;
+    const w = W * (.004 + .32 * u ** 1.6);
+    return {x, y, w};
+  };
+  return at;
+}
+function paintRiver(b, at, top, bottom) {
+  const g = b.createLinearGradient(0, at(0).y, 0, H);
+  g.addColorStop(0, top); g.addColorStop(1, bottom);
+  b.fillStyle = g; b.beginPath();
+  for (let i = 0; i <= 80; i++) { const p = at(i / 80); i ? b.lineTo(p.x - p.w / 2, p.y) : b.moveTo(p.x - p.w / 2, p.y); }
+  for (let i = 80; i >= 0; i--) { const p = at(i / 80); b.lineTo(p.x + p.w / 2, p.y); }
+  b.closePath(); b.fill();
+}
+function makeRipples(n) { return Array.from({length: n}, () => ({u: R(0, 1), o: R(-.4, .4), l: R(.15, .5), v: R(.01, .025), ph: R(0, 6)})); }
+function drawRipples(list, at, dt, t, col, glowX) {
+  for (const r of list) {
+    r.u += r.v * dt * (0.3 + r.u); if (r.u > 1) { r.u = 0.02; r.o = R(-.4, .4); }   // flows toward you
+    const p = at(r.u), x = p.x + r.o * p.w, len = p.w * r.l * .5;
+    let a = (.12 + .2 * Math.sin(t * 1.2 + r.ph) ** 2) * Math.min(1, r.u * 6);
+    if (glowX !== undefined) a += Math.max(0, 1 - Math.abs(x - glowX) / (W * .06)) * .45;
+    ctx.fillStyle = rgba(col, a); ctx.fillRect(x - len / 2, p.y, len, 1 + r.u * 2);
+  }
+}
+
+// ---------------- city helper ----------------
+function skyline(x, base, hMin, hMax, col, win, litChance, list, roofSnow) {
+  let px = R(-30, 0);
+  while (px < W + 30) {
+    const bw = W * R(.025, .07), bh = H * R(hMin, hMax), top = base - bh;
+    x.fillStyle = col; x.fillRect(px, top, bw, bh + H);
+    if (rand() < .25) x.fillRect(px + bw * .3, top - bh * .12, bw * .4, bh * .12);          // stepped top
+    if (rand() < .2) x.fillRect(px + bw * .48, top - bh * .3, Math.max(1.5, bw * .04), bh * .3);   // antenna
+    if (roofSnow) { x.fillStyle = roofSnow; x.beginPath(); x.roundRect(px - 1, top - 3, bw + 2, 5, 2.5); x.fill(); }
+    if (win) {                                          // windows
+      const ws = Math.max(3, bw * .09), gap = ws * 1.9;
+      for (let wy = top + gap; wy < base - gap; wy += gap) for (let wx = px + gap * .6; wx < px + bw - ws - gap * .3; wx += gap) {
+        if (rand() < litChance) { x.fillStyle = win; x.fillRect(wx, wy, ws, ws * 1.2); if (list && rand() < .12) list.push({x: wx, y: wy, s: ws, on: true, next: R(3, 30)}); }
+      }
+    }
+    px += bw + W * R(0, .01);
+  }
+}
+
+// =====================================================================
+// SCENES. Each has a few colour sets; build() paints the still layers
+// once, frame() adds the slow moving details every frame.
+// =====================================================================
+const SCENES = {
+
+  mountains: {
+    name: 'Layered mountains',
+    colours: [
+      {top: '#f6c8a8', bottom: '#fbeedd', sun: '#fff6e6', far: '#d7aeb4', near: '#3b2a48'},
+      {top: '#a9cbe3', bottom: '#f2eee6', sun: '#ffffff', far: '#b4c8db', near: '#1e3a56'},
+      {top: '#cfe0c3', bottom: '#f4f1e1', sun: '#fffbe8', far: '#a9bf9a', near: '#24382b'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .75);
+      sun(b, W * R(.6, .82), H * R(.16, .24), Math.min(W, H) * .06, p.sun, p.sun);
+      const n = 5;
+      for (let i = 0; i < n; i++) {
+        const nz = noise1(), base = H * (.42 + i * .1), amp = H * (.22 - i * .025), fr = R(.0025, .004) * (1 + i * .25);
+        ridge(b, x => base - (1 - Math.abs(fbm(nz, x * fr, 3) * 2 - 1)) * amp, mix(p.far, p.near, i / (n - 1)));
+      }
+      return {bg, clouds: makeClouds(5, .12, .32, '#ffffff', .5), birds: makeBirds(), p};
+    },
+    frame(s, dt, t) { ctx.drawImage(s.bg, 0, 0, W, H); drawClouds(s.clouds, dt); drawBirds(s.birds, dt, t, s.p.near); },
+  },
+
+  lake: {
+    name: 'Mirror lake',
+    colours: [
+      {top: '#f3b9a0', bottom: '#fde9d4', sun: '#fff4e2', far: '#c79fb0', near: '#4a3550', water: '#e9c3b4'},
+      {top: '#86b6d6', bottom: '#e8eef0', sun: '#ffffff', far: '#9db6cc', near: '#28445e', water: '#bcd2df'},
+    ],
+    build(p) {
+      const hz = .6;
+      const [mt, m] = layer();
+      sky(m, p.top, p.bottom, hz);
+      if (p.night) nightSky(m, hz, false);
+      const sx = W * R(.3, .7), sy = H * R(.3, .42), sr = Math.min(W, H) * .055;
+      sun(m, sx, sy, sr, p.sun, p.sun);
+      for (let i = 0; i < 3; i++) {
+        const nz = noise1(), base = H * (hz - .02 + i * .01), amp = H * (.26 - i * .07), fr = R(.002, .0035) * (1 + i * .4);
+        ridge(m, x => Math.min(H * hz, base - (1 - Math.abs(fbm(nz, x * fr) * 2 - 1)) * amp), mix(p.far, p.near, i / 2));
+      }
+      const [bg, b] = layer();
+      b.drawImage(mt, 0, 0, W, H);
+      // reflection: the scene above, flipped, softened into the water colour
+      b.save(); b.beginPath(); b.rect(0, H * hz, W, H); b.clip();
+      b.translate(0, H * hz * 2); b.scale(1, -1); b.globalAlpha = .55; b.drawImage(mt, 0, 0, W, H); b.restore();
+      b.globalAlpha = 1;
+      const g = b.createLinearGradient(0, H * hz, 0, H);
+      g.addColorStop(0, rgba(p.water, .35)); g.addColorStop(1, rgba(p.near, .55));
+      b.fillStyle = g; b.fillRect(0, H * hz, W, H);
+      b.fillStyle = rgba('#ffffff', .5); b.fillRect(0, H * hz - .5, W, 1);
+      const lines = Array.from({length: 70}, () => ({y: R(hz + .01, .98), x: R(0, 1), w: R(.02, .09), v: R(-.004, .004), ph: R(0, 6)}));
+      return {bg, lines, sx, hz, birds: makeBirds(), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      for (const l of s.lines) {                       // gentle shimmer on the water
+        l.x = (l.x + l.v * dt + 1) % 1;
+        const near = Math.max(0, 1 - Math.abs(l.x * W - s.sx) / (W * .12));
+        const a = (.08 + near * .35) * (.6 + .4 * Math.sin(t * .8 + l.ph));
+        ctx.fillStyle = rgba('#ffffff', a);
+        ctx.fillRect(l.x * W, l.y * H, l.w * W * (l.y - s.hz) * 2.2, 1.5);
+      }
+      drawBirds(s.birds, dt, t, s.p.near, s.hz - .2);
+    },
+  },
+
+  dunes: {
+    name: 'Desert dunes',
+    colours: [
+      {top: '#f7c58f', bottom: '#fde7c6', sun: '#fff3dc', far: '#efc08f', near: '#a4542f', shade: '#7a3a22'},
+      {top: '#e9a3a0', bottom: '#f8dcc8', sun: '#fff0e4', far: '#e7b1a0', near: '#8c3f4a', shade: '#5e2531'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .7);
+      if (p.night) { nightSky(b, .6, true); moon(b, W * R(.6, .85), H * R(.15, .25), Math.min(W, H) * .04, p.sun, true); }
+      else sun(b, W * R(.25, .75), H * R(.42, .5), Math.min(W, H) * .11, p.sun, p.sun);
+      const n = 5;
+      for (let i = 0; i < n; i++) {
+        const ph = R(0, 6), ph2 = R(0, 6), base = H * (.56 + i * .09), amp = H * (.05 + i * .012), fr = R(.002, .004);
+        const f = x => base - (Math.sin(x * fr + ph) * .7 + Math.sin(x * fr * 2.3 + ph2) * .3) * amp;
+        const c = mix(p.far, p.near, i / (n - 1));
+        ridge(b, f, c);
+        // shaded slope: a darker copy of the dune, clipped to its lower-left half
+        b.save(); b.beginPath(); b.moveTo(0, H);
+        for (let x = 0; x <= W; x += 4) b.lineTo(x, f(x) + Math.max(0, Math.sin(x * fr * 1.2 + ph)) * amp * 1.4);
+        b.lineTo(W, H); b.closePath(); b.fillStyle = rgba(p.shade, .14); b.fill(); b.restore();
+      }
+      const motes = Array.from({length: 40}, () => ({x: R(0, W), y: R(.5, 1) * H, v: R(6, 14), a: R(.1, .3)}));
+      return {bg, motes, p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      ctx.fillStyle = rgba('#fff8ec', .5);
+      for (const m of s.motes) {                       // drifting sand in the wind
+        m.x += m.v * dt; if (m.x > W) m.x = 0;
+        ctx.globalAlpha = m.a * (.6 + .4 * Math.sin(t + m.y)); ctx.fillRect(m.x, m.y + Math.sin(t * .5 + m.x * .01) * 3, 2, 1);
+      }
+      ctx.globalAlpha = 1;
+    },
+  },
+
+  ocean: {
+    name: 'Ocean horizon',
+    colours: [
+      {top: '#f4a77c', bottom: '#fbd9b0', sun: '#fff1da', sea: '#d3846b', deep: '#5a3550'},
+      {top: '#7fb2d8', bottom: '#dbe9f0', sun: '#ffffff', sea: '#5f93b7', deep: '#1d3f5c'},
+      {top: '#b9a6d6', bottom: '#f5d6d1', sun: '#fff5ee', sea: '#a68dbb', deep: '#3d2f5c'},
+    ],
+    build(p) {
+      const hz = R(.55, .62);
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, hz);
+      const sx = W * R(.35, .65), sr = Math.min(W, H) * .09;
+      b.save(); b.beginPath(); b.rect(0, 0, W, H * hz); b.clip();
+      sun(b, sx, H * hz + sr * .25, sr, p.sun, p.sun); b.restore();
+      const g = b.createLinearGradient(0, H * hz, 0, H);
+      g.addColorStop(0, p.sea); g.addColorStop(1, p.deep);
+      b.fillStyle = g; b.fillRect(0, H * hz, W, H);
+      const waves = Array.from({length: 90}, () => ({y: R(hz + .005, 1), x: R(0, 1), w: R(.01, .06), v: R(.002, .006), ph: R(0, 6)}));
+      return {bg, waves, sx, hz, clouds: makeClouds(4, .1, hz - .15, '#ffffff', .35), birds: makeBirds(), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawClouds(s.clouds, dt);
+      for (const w of s.waves) {
+        w.x = (w.x + w.v * dt) % 1;
+        const depth = (w.y - s.hz) / (1 - s.hz);
+        const inPath = Math.max(0, 1 - Math.abs(w.x * W - s.sx) / (W * (.03 + depth * .12)));
+        const a = (.07 + inPath * .55) * (.5 + .5 * Math.sin(t * 1.3 + w.ph));
+        ctx.fillStyle = rgba(inPath > .1 ? s.p.sun : '#ffffff', a);
+        ctx.fillRect(w.x * W, w.y * H, w.w * W * (.3 + depth * 2), 1 + depth * 1.5);
+      }
+      drawBirds(s.birds, dt, t, s.p.deep, s.hz - .15);
+    },
+  },
+
+  pines: {
+    name: 'Pine forest in fog',
+    colours: [
+      {top: '#dfe7e4', bottom: '#f2f2ec', fog: '#eef1ec', far: '#b9c9c2', near: '#1f3b33'},
+      {top: '#cfd8e6', bottom: '#f1eef0', fog: '#eceef3', far: '#b6c0d4', near: '#22304a'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .8);
+      const n = 5, layers = [];
+      for (let i = 0; i < n; i++) {
+        const [lc, l] = layer();
+        const nz = noise1(), base = H * (.5 + i * .1), col = mix(p.far, p.near, i / (n - 1));
+        const ground = x => base - fbm(nz, x * .003) * H * .06;
+        ridge(l, ground, col);
+        l.fillStyle = col;
+        const size = H * (.05 + i * .025);
+        for (let x = R(-20, 0); x < W + 20; x += size * R(.5, 1.1)) {   // a row of simple pines
+          const h = size * R(.7, 1.3), w = h * .38, y = ground(x) + 4;
+          l.beginPath();
+          for (let k = 0; k < 3; k++) {                // three stacked triangles per tree
+            const ty = y - h * (k * .3), tw = w * (1 - k * .25);
+            l.moveTo(x - tw, ty - h * .1); l.lineTo(x, ty - h * .55); l.lineTo(x + tw, ty - h * .1);
+          }
+          l.fill();
+        }
+        layers.push({c: lc, y: base});
+      }
+      return {bg, layers, p, birds: makeBirds()};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawBirds(s.birds, dt, t, s.p.far, .35);
+      s.layers.forEach((L, i) => {
+        ctx.drawImage(L.c, 0, 0, W, H);
+        if (i < s.layers.length - 1) {                 // a band of fog drifting in front of each row
+          const y = L.y + Math.sin(t * .05 + i) * H * .012, g = ctx.createLinearGradient(0, y - H * .12, 0, y + H * .06);
+          g.addColorStop(0, rgba(s.p.fog, 0)); g.addColorStop(.6, rgba(s.p.fog, .55)); g.addColorStop(1, rgba(s.p.fog, 0));
+          ctx.fillStyle = g; ctx.fillRect(0, y - H * .12, W, H * .18);
+        }
+      });
+    },
+  },
+
+
+  forest: {
+    name: 'Sunny forest',
+    colours: [
+      {top: '#bfe0d2', bottom: '#f4f3dc', sun: '#fffbe2', far: '#a9c99a', near: '#244d2c', leaves: ['#3f7a3a', '#5c9446', '#2f6233']},
+      {top: '#f6d9b0', bottom: '#fbf0dc', sun: '#fff5e0', far: '#c9c995', near: '#3b5226', leaves: ['#6c8f35', '#8aa340', '#4f7130']},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .7);
+      const sx = W * R(.3, .7), sy = H * R(.14, .22);
+      sun(b, sx, sy, Math.min(W, H) * .05, p.sun, p.sun);
+      const n = 4;
+      for (let i = 0; i < n; i++) {
+        const nz = noise1(), base = H * (.55 + i * .11), col = mix(p.far, p.near, i / (n - 1));
+        const ground = x => base - fbm(nz, x * .003) * H * .05;
+        ridge(b, ground, col);
+        const size = H * (.08 + i * .045);
+        if (i % 2) pineRow(b, ground, col, size, .8);
+        else roundRow(b, ground, [col, mix(col, p.leaves[0], .3), mix(col, p.leaves[1], .3)], size, .7);
+      }
+      return {bg, clouds: makeClouds(5, .08, .3, '#ffffff', .5), motes: makeFlakes(25, 'leaf'), birds: makeBirds(), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawClouds(s.clouds, dt);
+      drawBirds(s.birds, dt, t, s.p.near, .3);
+      drawFlakes(s.motes, dt, t, s.p.leaves);
+    },
+  },
+
+  snow: {
+    name: 'Snowy forest',
+    colours: [
+      {top: '#c9d9ea', bottom: '#f3f6fa', far: '#b9c8d8', near: '#2c4256', ground: '#f4f7fb', snow: '#ffffff'},
+      {top: '#e6cfd8', bottom: '#f8f1f3', far: '#c8b6c6', near: '#3d3350', ground: '#faf5f7', snow: '#ffffff'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .75);
+      const n = 5;
+      for (let i = 0; i < n; i++) {
+        const nz = noise1(), base = H * (.5 + i * .1), col = mix(p.far, p.near, i / (n - 1));
+        const ground = x => base - fbm(nz, x * .003) * H * .06;
+        pineRow(b, ground, col, H * (.06 + i * .03), .75, mix(p.snow, col, .12 + i * .04));
+        ridge(b, x => ground(x) + 3, mix(p.ground, p.far, .25 - i * .05));   // snowy ground in front
+      }
+      return {bg, snow: makeFlakes(220, 'snow'), p};
+    },
+    frame(s, dt, t) { ctx.drawImage(s.bg, 0, 0, W, H); drawFlakes(s.snow, dt, t); },
+  },
+
+  darkforest: {
+    name: 'Dark forest at night',
+    colours: [
+      {top: '#050a14', bottom: '#1b2a3a', moon: '#f1efe0', far: '#1e3040', near: '#03070c', fog: '#3a5064', fly: '#d8ff7a'},
+      {top: '#0a0716', bottom: '#2a1f3d', moon: '#f6ead8', far: '#2a2240', near: '#05030a', fog: '#4a3e62', fly: '#ffd36b'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .8);
+      const mx = W * R(.25, .75), my = H * R(.2, .32), mr = Math.min(W, H) * .07;   // big full moon behind the trees
+      const g = b.createRadialGradient(mx, my, mr, mx, my, mr * 6);
+      g.addColorStop(0, rgba(p.moon, .22)); g.addColorStop(1, rgba(p.moon, 0));
+      b.fillStyle = g; b.fillRect(0, 0, W, H);
+      b.fillStyle = p.moon; b.beginPath(); b.arc(mx, my, mr, 0, 7); b.fill();
+      const stars = Array.from({length: 90}, () => ({x: R(0, W), y: R(0, .45) * H, s: R(.5, 1.4), ph: R(0, 6), sp: R(.5, 2)}));
+      const layers = [], n = 4;
+      for (let i = 0; i < n; i++) {
+        const [lc, l] = layer();
+        const nz = noise1(), base = H * (.6 + i * .1), col = mix(p.far, p.near, i / (n - 1));
+        const ground = x => base - fbm(nz, x * .003) * H * .05;
+        ridge(l, ground, col);
+        pineRow(l, ground, col, H * (.12 + i * .07), .55);
+        layers.push({c: lc, y: base});
+      }
+      return {bg, stars, layers, flies: makeFireflies(40), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      for (const st of s.stars) {
+        ctx.globalAlpha = .3 + .7 * (.5 + .5 * Math.sin(t * st.sp + st.ph));
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(st.x, st.y, st.s, st.s);
+      }
+      ctx.globalAlpha = 1;
+      s.layers.forEach((L, i) => {
+        ctx.drawImage(L.c, 0, 0, W, H);
+        if (i < s.layers.length - 1) {
+          const y = L.y + Math.sin(t * .06 + i) * H * .01, g = ctx.createLinearGradient(0, y - H * .1, 0, y + H * .05);
+          g.addColorStop(0, rgba(s.p.fog, 0)); g.addColorStop(.6, rgba(s.p.fog, .3)); g.addColorStop(1, rgba(s.p.fog, 0));
+          ctx.fillStyle = g; ctx.fillRect(0, y - H * .1, W, H * .15);
+        }
+      });
+      drawFireflies(s.flies, dt, t, s.p.fly);
+    },
+  },
+
+  autumn: {
+    name: 'Autumn forest',
+    colours: [
+      {top: '#f3cfa6', bottom: '#fbeedb', sun: '#fff4e0', far: '#e3b894', near: '#5a2c1c', leaves: ['#d9622b', '#e89a3c', '#b8432a', '#f0c25a']},
+      {top: '#d8c7dc', bottom: '#f6ecea', sun: '#fff6f0', far: '#d3aaa6', near: '#4a2232', leaves: ['#c2453d', '#e07b4f', '#9e2f45', '#f0b062']},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .7);
+      sun(b, W * R(.2, .8), H * R(.2, .3), Math.min(W, H) * .055, p.sun, p.sun);
+      const n = 4;
+      for (let i = 0; i < n; i++) {
+        const nz = noise1(), base = H * (.55 + i * .12), col = mix(p.far, p.near, i / (n - 1));
+        const ground = x => base - fbm(nz, x * .003) * H * .05;
+        ridge(b, ground, col);
+        roundRow(b, ground, [col, ...p.leaves.map(c => mix(c, col, .35 + (n - 1 - i) * .15))], H * (.09 + i * .05), .6);
+      }
+      return {bg, leaves: makeFlakes(45, 'leaf'), p};
+    },
+    frame(s, dt, t) { ctx.drawImage(s.bg, 0, 0, W, H); drawFlakes(s.leaves, dt, t, s.p.leaves); },
+  },
+
+
+  nightlake: {
+    name: 'Lake under the moon',
+    colours: [
+      {night: 1, top: '#070b22', bottom: '#2b2f5e', sun: '#f4f0dc', far: '#2c3160', near: '#0a0c22', water: '#3a3f78'},
+      {night: 1, top: '#04141c', bottom: '#1d4450', sun: '#eef5ef', far: '#1e4a52', near: '#05161b', water: '#2b6470'},
+    ],
+    build(p) { return SCENES.lake.build(p); },
+    frame(s, dt, t) { SCENES.lake.frame(s, dt, t); },
+  },
+
+  desertnight: {
+    name: 'Desert under the stars',
+    colours: [
+      {night: 1, top: '#0a0a24', bottom: '#3b2c55', sun: '#f6eed6', far: '#4a3a62', near: '#140f22', shade: '#000000'},
+      {night: 1, top: '#081420', bottom: '#2f4255', sun: '#eef2f6', far: '#3a4c5e', near: '#0d151d', shade: '#000000'},
+    ],
+    build(p) { return SCENES.dunes.build(p); },
+    frame(s, dt, t) { SCENES.dunes.frame(s, dt, t); },
+  },
+
+  aurora: {
+    name: 'Northern lights',
+    colours: [
+      {top: '#03101a', bottom: '#0f2a35', far: '#1b3440', near: '#04090d', snow: '#c9d8e0', a1: '#5cffb0', a2: '#38c9ff', a3: '#c77dff'},
+      {top: '#0b0818', bottom: '#20193a', far: '#2c2546', near: '#07050e', snow: '#d4cfe6', a1: '#7dffb2', a2: '#ff7ad9', a3: '#7ab8ff'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .8); nightSky(b, .65, false);
+      const [hc, h] = layer();
+      for (let i = 0; i < 3; i++) {
+        const nz = noise1(), base = H * (.62 + i * .1), col = mix(p.far, p.near, i / 2);
+        const ground = x => base - fbm(nz, x * .0025) * H * .1;
+        ridge(h, ground, col);
+        if (i > 0) pineRow(h, ground, col, H * (.05 + i * .04), .9, mix(p.snow, col, .5));
+      }
+      // each ribbon of light: a vertical glow strip, repeated along a slowly waving curve
+      const ribbons = [p.a1, p.a2, p.a3].map((c, i) => {
+        const strip = document.createElement('canvas'); strip.width = 1; strip.height = 256;
+        const sx = strip.getContext('2d'), g = sx.createLinearGradient(0, 0, 0, 256);
+        g.addColorStop(0, rgba(c, 0)); g.addColorStop(.75, rgba(c, .5)); g.addColorStop(.95, rgba(c, .9)); g.addColorStop(1, rgba(c, 0));
+        sx.fillStyle = g; sx.fillRect(0, 0, 1, 256);
+        return {strip, base: R(.25, .4), amp: R(.02, .05), f: R(.5, 1.2), ph: R(0, 6), hgt: R(.2, .32), sp: R(.05, .1), on: i < 2 ? 1 : .6};
+      });
+      return {bg, hills: hc, ribbons, tw: makeTwinkles(60, .55), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawTwinkles(s.tw, t);
+      ctx.save(); ctx.globalCompositeOperation = 'lighter';
+      for (const r of s.ribbons) {
+        for (let x = 0; x < W; x += 4) {           // columns exactly side by side = no stripes
+          const u = x / W;
+          const y = H * (r.base + Math.sin(u * r.f * 6.28 + t * r.sp + r.ph) * r.amp + Math.sin(u * 11 + t * r.sp * 2.3) * .015);
+          const a = r.on * (.25 + .75 * (.5 + .5 * Math.sin(u * 9 + t * .4 + r.ph)) * (.5 + .5 * Math.sin(u * 3.7 - t * .25)));
+          ctx.globalAlpha = a * .55; ctx.drawImage(r.strip, x, y - H * r.hgt, 4, H * r.hgt);
+        }
+      }
+      ctx.restore(); ctx.globalAlpha = 1;
+      ctx.drawImage(s.hills, 0, 0, W, H);
+    },
+  },
+
+  river: {
+    name: 'River valley',
+    colours: [
+      {top: '#bcdced', bottom: '#f4f1e4', sun: '#fffbe8', far: '#a8c4b0', near: '#2f5a3a', rTop: '#d9ecf0', rBot: '#5f97ad'},
+      {top: '#f3c6a5', bottom: '#fbeedd', sun: '#fff4e2', far: '#c8b59a', near: '#4d5a30', rTop: '#f6dccb', rBot: '#c08a7a'},
+    ],
+    build(p) {
+      const hz = .5, [bg, b] = layer();
+      sky(b, p.top, p.bottom, hz);
+      sun(b, W * R(.2, .8), H * R(.16, .28), Math.min(W, H) * .045, p.sun, p.sun);
+      for (let i = 0; i < 3; i++) {                     // hills behind
+        const nz = noise1(), base = H * (hz + .01 - i * 0), amp = H * (.16 - i * .04);
+        ridge(b, x => base - fbm(nz, x * .003 * (1 + i * .3)) * amp, mix(p.far, p.near, i * .2));
+      }
+      const g = b.createLinearGradient(0, H * hz, 0, H);  // the valley floor
+      g.addColorStop(0, mix(p.far, p.near, .45)); g.addColorStop(1, p.near);
+      b.fillStyle = g; b.fillRect(0, H * hz, W, H);
+      const at = riverShape(hz);
+      paintRiver(b, at, p.rTop, p.rBot);
+      for (let side = -1; side <= 1; side += 2)           // little trees along the banks
+        for (let i = 0; i < 14; i++) {
+          const u = R(.05, .9), q = at(u), x = q.x + side * (q.w / 2 + R(.05, .4) * q.w + 6), s = 4 + u * 26;
+          b.fillStyle = mix(p.near, '#000000', .15);
+          b.beginPath(); b.moveTo(x - s * .35, q.y); b.lineTo(x, q.y - s); b.lineTo(x + s * .35, q.y); b.fill();
+        }
+      return {bg, at, rip: makeRipples(120), clouds: makeClouds(4, .08, .3, '#ffffff', .5), birds: makeBirds(), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawClouds(s.clouds, dt);
+      drawRipples(s.rip, s.at, dt, t, '#ffffff');
+      drawBirds(s.birds, dt, t, s.p.near, .35);
+    },
+  },
+
+  rivernight: {
+    name: 'River at night',
+    colours: [
+      {top: '#060a1e', bottom: '#233059', moon: '#f4f0dc', far: '#22305a', near: '#060a16', rTop: '#4a5a90', rBot: '#0c1430', fly: '#dfff80'},
+      {top: '#050f14', bottom: '#1b3d44', moon: '#eef6f0', far: '#1c3f44', near: '#040c0e', rTop: '#3d7a80', rBot: '#08191c', fly: '#ffd46b'},
+    ],
+    build(p) {
+      const hz = .5, [bg, b] = layer();
+      sky(b, p.top, p.bottom, hz); nightSky(b, hz - .05, false);
+      const mx = W * R(.3, .7), my = H * R(.14, .26);
+      moon(b, mx, my, Math.min(W, H) * .05, p.moon, false);
+      for (let i = 0; i < 3; i++) {
+        const nz = noise1(), base = H * (hz + .01), amp = H * (.16 - i * .04);
+        ridge(b, x => base - fbm(nz, x * .003 * (1 + i * .3)) * amp, mix(p.far, p.near, i * .25));
+      }
+      b.fillStyle = p.near; b.fillRect(0, H * hz, W, H);
+      const at = riverShape(hz);
+      paintRiver(b, at, p.rTop, p.rBot);
+      for (let side = -1; side <= 1; side += 2)
+        for (let i = 0; i < 14; i++) {
+          const u = R(.05, .9), q = at(u), x = q.x + side * (q.w / 2 + R(.05, .4) * q.w + 6), s = 4 + u * 30;
+          b.fillStyle = '#02040a';
+          b.beginPath(); b.moveTo(x - s * .35, q.y); b.lineTo(x, q.y - s); b.lineTo(x + s * .35, q.y); b.fill();
+        }
+      return {bg, at, mx, rip: makeRipples(140), tw: makeTwinkles(50, hz - .1), flies: makeFireflies(30), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawTwinkles(s.tw, t);
+      drawRipples(s.rip, s.at, dt, t, s.p.moon, s.mx);  // moonlight sparkles on the water
+      drawFireflies(s.flies, dt, t, s.p.fly);
+    },
+  },
+
+  city: {
+    name: 'City at dusk',
+    colours: [
+      {top: '#f2a98a', bottom: '#fbe0c4', sun: '#fff0dc', far: '#d79a93', near: '#3a2a44', win: '#ffe2a8'},
+      {top: '#9cc3de', bottom: '#eef1ee', sun: '#ffffff', far: '#a9bccd', near: '#2a3a52', win: '#fff4cf'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .75);
+      sun(b, W * R(.2, .8), H * R(.3, .45), Math.min(W, H) * .07, p.sun, p.sun);
+      const base = H * .82;
+      for (let i = 0; i < 3; i++)
+        skyline(b, base + i * H * .03, .12 + i * .04, .4 - i * .06, mix(p.far, p.near, i / 2), i === 2 ? rgba(p.win, .35) : null, .25);
+      b.fillStyle = p.near; b.fillRect(0, base + H * .06, W, H);
+      return {bg, clouds: makeClouds(5, .08, .35, '#ffffff', .45), birds: makeBirds(), p};
+    },
+    frame(s, dt, t) { ctx.drawImage(s.bg, 0, 0, W, H); drawClouds(s.clouds, dt); drawBirds(s.birds, dt, t, s.p.near, .4); },
+  },
+
+  citynight: {
+    name: 'City lights by the river',
+    colours: [
+      {top: '#060818', bottom: '#28214a', moon: '#f3efdc', far: '#2a2650', near: '#0a0a18', win: '#ffd27a', water: '#120f28', car: '#ffe6a8', tail: '#ff5a5a'},
+      {top: '#03111a', bottom: '#183747', moon: '#eaf3f2', far: '#1f3e4c', near: '#050d12', win: '#ffe08a', water: '#071820', car: '#fff1c4', tail: '#ff6b5a'},
+    ],
+    build(p) {
+      const [mc, m] = layer();                          // sky + city (reflected later)
+      const wl = .66;                                    // waterline
+      sky(m, p.top, p.bottom, wl); nightSky(m, .4, false);
+      moon(m, W * R(.65, .88), H * R(.12, .22), Math.min(W, H) * .035, p.moon, true);
+      const flick = [];
+      for (let i = 0; i < 3; i++)
+        skyline(m, H * wl - H * .01 + i * H * .005, .1 + i * .05, .38 - i * .08, mix(p.far, p.near, i / 2), i ? p.win : rgba(p.win, .5), i ? .3 : .15, i ? flick : null);
+      const [bg, b] = layer();
+      b.drawImage(mc, 0, 0, W, H);
+      b.fillStyle = p.water; b.fillRect(0, H * wl, W, H);
+      b.save(); b.beginPath(); b.rect(0, H * wl, W, H); b.clip();         // blurred, darker reflection
+      b.translate(0, H * wl * 2); b.scale(1, -1); b.globalAlpha = .35; b.filter = 'blur(3px)';
+      b.drawImage(mc, 0, 0, W, H); b.restore(); b.globalAlpha = 1; b.filter = 'none';
+      b.fillStyle = p.near; b.fillRect(0, H * wl - 2, W, H * .012);      // riverside road
+      const cars = Array.from({length: 10}, () => ({x: R(0, W), v: R(40, 90) * (rand() < .5 ? 1 : -1)}));
+      const rip = Array.from({length: 120}, () => ({x: R(0, 1), y: R(wl + .02, 1), w: R(.01, .05), ph: R(0, 6), v: R(-.003, .003)}));
+      return {bg, flick, cars, rip, wl, tw: makeTwinkles(40, .35), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawTwinkles(s.tw, t);
+      for (const w of s.flick) {                         // a few windows switch on and off
+        w.next -= dt; if (w.next <= 0) { w.on = !w.on; w.next = R(4, 40); }
+        if (!w.on) { ctx.fillStyle = mix(s.p.near, s.p.far, .3); ctx.fillRect(w.x, w.y, w.s, w.s * 1.2); }
+      }
+      const y = H * s.wl + H * .002;
+      for (const c of s.cars) {                          // headlights one way, tail lights the other
+        c.x += c.v * dt; if (c.x > W + 20) c.x = -20; if (c.x < -20) c.x = W + 20;
+        ctx.fillStyle = c.v > 0 ? s.p.car : s.p.tail;
+        ctx.fillRect(c.x, y, 3, 2); ctx.fillRect(c.x + (c.v > 0 ? -6 : 6), y, 3, 2);
+      }
+      for (const r of s.rip) {                           // light ripples on the river
+        r.x = (r.x + r.v * dt + 1) % 1;
+        ctx.fillStyle = rgba(s.p.win, .08 + .18 * (.5 + .5 * Math.sin(t * 1.4 + r.ph)));
+        ctx.fillRect(r.x * W, r.y * H, r.w * W, 1.2);
+      }
+    },
+  },
+
+
+  cityrain: {
+    name: 'Rainy city night',
+    colours: [
+      {top: '#10161f', bottom: '#2c3a4a', far: '#26323f', near: '#0b1016', win: '#ffd48a', street: '#0e141b', rain: '#a9c3d9'},
+      {top: '#120f1c', bottom: '#33294a', far: '#2c2640', near: '#0c0a13', win: '#ff9fc2', street: '#100d17', rain: '#c7b7e6'},
+    ],
+    build(p) {
+      const st = .72, [mc, m] = layer();
+      sky(m, p.top, p.bottom, st);
+      const flick = [];
+      for (let i = 0; i < 3; i++)
+        skyline(m, H * st + i * H * .004, .12 + i * .06, .45 - i * .08, mix(p.far, p.near, i / 2), i ? p.win : rgba(p.win, .4), i ? .32 : .15, i ? flick : null);
+      const [bg, b] = layer();
+      b.drawImage(mc, 0, 0, W, H);
+      b.fillStyle = p.street; b.fillRect(0, H * st, W, H);
+      b.save(); b.beginPath(); b.rect(0, H * st, W, H); b.clip();      // wet street: long, blurry reflections
+      b.translate(0, H * st * 2); b.scale(1, -1.6); b.globalAlpha = .3; b.filter = 'blur(4px)';
+      b.drawImage(mc, 0, 0, W, H); b.restore(); b.globalAlpha = 1; b.filter = 'none';
+      const drops = Array.from({length: 260}, () => ({x: R(0, W), y: R(0, H), l: R(10, 26), v: R(500, 800), a: R(.15, .45)}));
+      return {bg, flick, drops, flash: 0, nextFlash: R(25, 60), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      for (const w of s.flick) {
+        w.next -= dt; if (w.next <= 0) { w.on = !w.on; w.next = R(4, 40); }
+        if (!w.on) { ctx.fillStyle = mix(s.p.near, s.p.far, .3); ctx.fillRect(w.x, w.y, w.s, w.s * 1.2); }
+      }
+      ctx.strokeStyle = s.p.rain; ctx.lineWidth = 1;   // slanted rain
+      ctx.beginPath();
+      for (const d of s.drops) {
+        d.y += d.v * dt; d.x -= d.v * dt * .12;
+        if (d.y > H) { d.y = -d.l; d.x = R(0, W * 1.1); }
+        ctx.moveTo(d.x, d.y); ctx.lineTo(d.x + d.l * .12, d.y - d.l);
+      }
+      ctx.globalAlpha = .35; ctx.stroke(); ctx.globalAlpha = 1;
+      s.nextFlash -= dt;                                 // distant lightning, once in a while
+      if (s.nextFlash <= 0) { s.flash = 1; s.nextFlash = R(30, 70); }
+      if (s.flash > 0) { ctx.fillStyle = `rgba(220,230,255,${.18 * s.flash})`; ctx.fillRect(0, 0, W, H); s.flash -= dt * 3; }
+    },
+  },
+
+  citysnow: {
+    name: 'Snowy city evening',
+    colours: [
+      {top: '#2a2d55', bottom: '#8a7fa8', far: '#6f6a92', near: '#25233f', win: '#ffd890', ground: '#e9e8f2', snow: '#f4f3fa'},
+      {top: '#1c3247', bottom: '#7f9cb2', far: '#61809a', near: '#1b2d3e', win: '#ffe1a0', ground: '#e8eef3', snow: '#f5f8fb'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .8);
+      const base = H * .8, flick = [];
+      for (let i = 0; i < 3; i++)
+        skyline(b, base + i * H * .015, .12 + i * .05, .42 - i * .08, mix(p.far, p.near, i / 2), i ? p.win : null, .3, i === 2 ? flick : null, mix(p.snow, p.far, i * .15));
+      b.fillStyle = p.ground; b.fillRect(0, base + H * .03, W, H);
+      const g = b.createLinearGradient(0, base + H * .03, 0, H);
+      g.addColorStop(0, rgba(p.win, .12)); g.addColorStop(1, rgba(p.win, 0));
+      b.fillStyle = g; b.fillRect(0, base + H * .03, W, H);
+      return {bg, flick, snow: makeFlakes(240, 'snow'), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      for (const w of s.flick) {
+        w.next -= dt; if (w.next <= 0) { w.on = !w.on; w.next = R(4, 40); }
+        if (!w.on) { ctx.fillStyle = s.p.near; ctx.fillRect(w.x, w.y, w.s, w.s * 1.2); }
+      }
+      drawFlakes(s.snow, dt, t);
+    },
+  },
+
+  bridge: {
+    name: 'Bridge at sunset',
+    colours: [
+      {top: '#f08c6a', bottom: '#fcd7a8', sun: '#fff0d8', far: '#c97b7a', near: '#3a2236', water: '#a35a62', lights: '#fff0c0'},
+      {top: '#6f8fc9', bottom: '#f3c6b8', sun: '#fff4ea', far: '#8f8fb3', near: '#232a47', water: '#5a6a9a', lights: '#ffe8b0'},
+    ],
+    build(p) {
+      const wl = .68, [bg, b] = layer();
+      sky(b, p.top, p.bottom, wl);
+      const sx = W * R(.55, .8), sr = Math.min(W, H) * .07;
+      sun(b, sx, H * (wl - .22), sr, p.sun, p.sun);
+      skyline(b, H * wl, .05, .2, mix(p.far, p.top, .2), null, 0);              // far city
+      const g = b.createLinearGradient(0, H * wl, 0, H);
+      g.addColorStop(0, p.water); g.addColorStop(1, p.near);
+      b.fillStyle = g; b.fillRect(0, H * wl, W, H);
+      // suspension bridge
+      const deck = H * (wl - .06), t1 = W * R(.18, .28), t2 = W * R(.62, .75), th = H * .24;
+      b.strokeStyle = p.near; b.fillStyle = p.near;
+      b.fillRect(0, deck, W, H * .012);                                       // road deck
+      for (const tx of [t1, t2]) { b.fillRect(tx - 5, deck - th, 10, th + H * .07); b.fillRect(tx - 9, deck - th * .55, 18, 4); }
+      const cable = x => {                                                    // main cable sagging between and beyond towers
+        if (x < t1) return deck - th + (t1 - x) / t1 * th * .9 * ((t1 - x) / t1) ** 0 * 1;
+        if (x > t2) return deck - th + (x - t2) / (W - t2) * th * .9;
+        const u = (x - t1) / (t2 - t1); return deck - th + Math.sin(u * Math.PI) * th * .85;
+      };
+      b.lineWidth = 2; b.beginPath();
+      for (let x = 0; x <= W; x += 4) x ? b.lineTo(x, cable(x)) : b.moveTo(x, cable(x)); b.stroke();
+      b.lineWidth = 1; b.beginPath();
+      for (let x = 6; x < W; x += 14) { b.moveTo(x, cable(x)); b.lineTo(x, deck); } b.stroke();   // hangers
+      const cars = Array.from({length: 14}, () => ({x: R(0, W), v: R(50, 90) * (rand() < .5 ? 1 : -1)}));
+      const waves = Array.from({length: 90}, () => ({y: R(wl + .01, 1), x: R(0, 1), w: R(.01, .05), v: R(.002, .005), ph: R(0, 6)}));
+      return {bg, cars, deck, waves, sx, wl, birds: makeBirds(), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      for (const c of s.cars) {                        // car lights crossing the bridge
+        c.x += c.v * dt; if (c.x > W + 10) c.x = -10; if (c.x < -10) c.x = W + 10;
+        ctx.fillStyle = c.v > 0 ? s.p.lights : '#ff6a5a'; ctx.fillRect(c.x, s.deck - 2, 3, 2);
+      }
+      for (const w of s.waves) {
+        w.x = (w.x + w.v * dt) % 1;
+        const inPath = Math.max(0, 1 - Math.abs(w.x * W - s.sx) / (W * .08));
+        ctx.fillStyle = rgba(s.p.sun, (.06 + inPath * .5) * (.5 + .5 * Math.sin(t * 1.3 + w.ph)));
+        ctx.fillRect(w.x * W, w.y * H, w.w * W, 1.4);
+      }
+      drawBirds(s.birds, dt, t, s.p.near, .4);
+    },
+  },
+
+  cityfog: {
+    name: 'Foggy city morning',
+    colours: [
+      {top: '#dfe4e8', bottom: '#f3f2ee', fog: '#eef0f0', far: '#c4ccd3', near: '#3c4a58'},
+      {top: '#ecdcd2', bottom: '#f7efe8', fog: '#f5ece6', far: '#d2c2bb', near: '#4f3f45'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .8);
+      const layers = [], n = 4;
+      for (let i = 0; i < n; i++) {
+        const [lc, l] = layer(), base = H * (.56 + i * .12);
+        const col = mix(p.far, p.near, i / (n - 1));
+        skyline(l, base, .1, .42 - i * .09, col, null, 0);
+        l.fillStyle = col; l.fillRect(0, base, W, H);
+        layers.push({c: lc, y: base});
+      }
+      return {bg, layers, birds: makeBirds(), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      drawBirds(s.birds, dt, t, s.p.far, .35);
+      s.layers.forEach((L, i) => {
+        ctx.drawImage(L.c, 0, 0, W, H);
+        if (i === s.layers.length - 1) return;
+        const y = L.y - H * .02 + Math.sin(t * .06 + i * 1.7) * H * .02;   // fog rolling between the blocks
+        const g = ctx.createLinearGradient(0, y - H * .14, 0, y + H * .04);
+        g.addColorStop(0, rgba(s.p.fog, 0)); g.addColorStop(.7, rgba(s.p.fog, .7)); g.addColorStop(1, rgba(s.p.fog, 0));
+        ctx.fillStyle = g; ctx.fillRect(0, y - H * .14, W, H * .18);
+      });
+    },
+  },
+
+  night: {
+    name: 'Night valley',
+    colours: [
+      {top: '#0b1030', bottom: '#2d2b5a', moon: '#f6f0d8', far: '#3a3a6a', near: '#0d0f22', glow: '#ffc56b'},
+      {top: '#071a24', bottom: '#1f4250', moon: '#eef6f2', far: '#2a5260', near: '#06131a', glow: '#ffb35c'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .8);
+      // crescent: a full moon with a sky-coloured bite taken out
+      const mx = W * R(.6, .85), my = H * R(.16, .28), mr = Math.min(W, H) * .045;
+      const g = b.createRadialGradient(mx, my, mr, mx, my, mr * 5);
+      g.addColorStop(0, rgba(p.moon, .18)); g.addColorStop(1, rgba(p.moon, 0));
+      b.fillStyle = g; b.fillRect(0, 0, W, H);
+      const [mc, m] = layer();
+      m.fillStyle = p.moon; m.beginPath(); m.arc(mx, my, mr, 0, 7); m.fill();
+      m.globalCompositeOperation = 'destination-out';
+      m.beginPath(); m.arc(mx + mr * .45, my - mr * .25, mr * .9, 0, 7); m.fill();
+      b.drawImage(mc, 0, 0, W, H);
+      const stars = Array.from({length: 160}, () => ({x: R(0, W), y: R(0, .6) * H, s: R(.5, 1.6), ph: R(0, 6), sp: R(.5, 2)}));
+      const [hc, h] = layer();
+      let cabin;
+      for (let i = 0; i < 3; i++) {
+        const ph = R(0, 6), base = H * (.62 + i * .1), amp = H * (.06 - i * .01), fr = R(.002, .004);
+        const f = x => base - Math.sin(x * fr + ph) * amp - Math.sin(x * fr * 2.7 + ph) * amp * .3;
+        ridge(h, f, mix(p.far, p.near, i / 2));
+        if (i === 1) { const cx = W * R(.2, .45); cabin = {x: cx, y: f(cx) + 2}; }
+      }
+      // tiny cabin on the middle hill
+      const s = Math.min(W, H) * .032, col = mix(p.far, p.near, .5);
+      h.fillStyle = col; h.fillRect(cabin.x - s, cabin.y - s * 1.1, s * 2, s * 1.2);
+      h.beginPath(); h.moveTo(cabin.x - s * 1.3, cabin.y - s * 1.05); h.lineTo(cabin.x, cabin.y - s * 2);
+      h.lineTo(cabin.x + s * 1.3, cabin.y - s * 1.05); h.fill();
+      cabin.s = s;
+      return {bg, hills: hc, stars, cabin, shoot: null, nextShoot: R(6, 15), p};
+    },
+    frame(s, dt, t) {
+      ctx.drawImage(s.bg, 0, 0, W, H);
+      for (const st of s.stars) {                      // twinkling stars
+        ctx.globalAlpha = .35 + .65 * (.5 + .5 * Math.sin(t * st.sp + st.ph));
+        ctx.fillStyle = '#ffffff'; ctx.fillRect(st.x, st.y, st.s, st.s);
+      }
+      ctx.globalAlpha = 1;
+      s.nextShoot -= dt;                               // a shooting star every so often
+      if (!s.shoot && s.nextShoot <= 0) { s.shoot = {x: R(.1, .7) * W, y: R(.05, .25) * H, life: 0}; s.nextShoot = R(20, 45); }
+      if (s.shoot) {
+        const sh = s.shoot; sh.life += dt;
+        const k = sh.life / 1.2, x = sh.x + k * W * .25, y = sh.y + k * H * .12;
+        const g = ctx.createLinearGradient(x - W * .06, y - H * .03, x, y);
+        g.addColorStop(0, 'rgba(255,255,255,0)'); g.addColorStop(1, `rgba(255,255,255,${.9 * (1 - k)})`);
+        ctx.strokeStyle = g; ctx.lineWidth = 1.5;
+        ctx.beginPath(); ctx.moveTo(x - W * .06, y - H * .03); ctx.lineTo(x, y); ctx.stroke();
+        if (k >= 1) s.shoot = null;
+      }
+      ctx.drawImage(s.hills, 0, 0, W, H);
+      const c = s.cabin, glow = .75 + .25 * Math.sin(t * 1.7) * Math.sin(t * .63);   // warm flickering window
+      const g = ctx.createRadialGradient(c.x, c.y - c.s * .5, 1, c.x, c.y - c.s * .5, c.s * 4);
+      g.addColorStop(0, rgba(s.p.glow, .35 * glow)); g.addColorStop(1, rgba(s.p.glow, 0));
+      ctx.fillStyle = g; ctx.fillRect(c.x - c.s * 4, c.y - c.s * 4.5, c.s * 8, c.s * 8);
+      ctx.fillStyle = rgba(s.p.glow, glow); ctx.fillRect(c.x - c.s * .3, c.y - c.s * .75, c.s * .6, c.s * .5);
+    },
+  },
+
+  tea: {
+    name: 'Tea hills',
+    colours: [
+      {top: '#cfe3d6', bottom: '#f3f1df', sun: '#fffbe6', far: '#a9c7a6', near: '#2e5a34', line: '#244a2a'},
+      {top: '#f2d3b3', bottom: '#f8eedc', sun: '#fff6e8', far: '#bcc79a', near: '#4a6a2c', line: '#3a5422'},
+    ],
+    build(p) {
+      const [bg, b] = layer();
+      sky(b, p.top, p.bottom, .6);
+      sun(b, W * R(.2, .8), H * R(.2, .3), Math.min(W, H) * .045, p.sun, p.sun);
+      for (let i = 0; i < 2; i++) {                    // misty far ridges
+        const nz = noise1(), base = H * (.42 + i * .06);
+        ridge(b, x => base - fbm(nz, x * .003) * H * .12, mix(p.far, p.bottom, .45 - i * .2));
+      }
+      const n = 3;
+      for (let i = 0; i < n; i++) {                    // rounded hills covered in terrace rows
+        const cx = W * R(-.1, 1.1), wid = W * R(.45, .8), top = H * (.5 + i * .12), col = mix(p.far, p.near, (i + 1) / n);
+        const f = x => { const u = (x - cx) / wid; return top + (u * u) * H * .5; };
+        ridge(b, f, col);
+        b.save(); b.beginPath(); b.moveTo(0, H);
+        for (let x = 0; x <= W; x += 4) b.lineTo(x, f(x)); b.lineTo(W, H); b.closePath(); b.clip();
+        b.strokeStyle = rgba(p.line, .28); b.lineWidth = 1.4;
+        const gap = H * (.012 + i * .004);
+        for (let k = 1; k < 60; k++) {                 // each terrace follows the hill's curve
+          b.beginPath();
+          for (let x = 0; x <= W; x += 6) {
+            const y = f(x) + k * gap * (1 + Math.abs(x - cx) / wid * .4);
+            x ? b.lineTo(x, y) : b.moveTo(x, y);
+          }
+          b.stroke();
+        }
+        b.restore();
+      }
+      return {bg, clouds: makeClouds(5, .08, .3, '#ffffff', .55), birds: makeBirds(), p};
+    },
+    frame(s, dt, t) { ctx.drawImage(s.bg, 0, 0, W, H); drawClouds(s.clouds, dt); drawBirds(s.birds, dt, t, s.p.near, .35); },
+  },
+};
+
+// ---------------- state ----------------
+// every refresh = a different random scene, colour set and layout.
+// (Put a scene in the URL, e.g. #snow, to always open that one.)
+let sceneKey, colourIdx, auto = false, viewSeed = Math.floor(Math.random() * 1e9), lastScene;
+try { const s = JSON.parse(localStorage.getItem('scenery') || '{}'); lastScene = s.scene; auto = !!s.auto; } catch (e) {}
+const fromHash = location.hash.slice(1);
+if (SCENES[fromHash]) sceneKey = fromHash;
+else { const keys = Object.keys(SCENES).filter(k => k !== lastScene); sceneKey = keys[Math.floor(Math.random() * keys.length)]; }
+colourIdx = Math.floor(Math.random() * SCENES[sceneKey].colours.length);
+const remember = () => { try { localStorage.setItem('scenery', JSON.stringify({scene: sceneKey, auto})); } catch (e) {} };
+
+let state, fadeFrom = null, fade = 1;
+function build(keepFade) {
+  if (keepFade && state) {                             // cross-fade from the current picture
+    fadeFrom = document.createElement('canvas'); fadeFrom.width = cv.width; fadeFrom.height = cv.height;
+    fadeFrom.getContext('2d').drawImage(cv, 0, 0); fade = 0;
+  }
+  seed = viewSeed;
+  const sc = SCENES[sceneKey];
+  state = sc.build(sc.colours[colourIdx % sc.colours.length]);
+}
+
+// film grain for a printed look
+let grain;
+function makeGrain() {
+  const g = document.createElement('canvas'); g.width = g.height = 256;
+  const x = g.getContext('2d'), img = x.createImageData(256, 256);
+  for (let i = 0; i < img.data.length; i += 4) { const v = Math.random() * 255;
+    img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 14; }
+  x.putImageData(img, 0, 0); grain = ctx.createPattern(g, 'repeat');
+}
+
+function resize() {
+  DPR = Math.min(devicePixelRatio || 1, 2);
+  W = innerWidth; H = innerHeight;
+  cv.width = W * DPR; cv.height = H * DPR; ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+  makeGrain(); build(false);
+}
+
+let last = 0;
+function loop(now) {
+  requestAnimationFrame(loop);
+  const t = now / 1000, dt = Math.min(.05, Math.max(0, t - last)); last = t;
+  if (document.hidden) return;
+  SCENES[sceneKey].frame(state, dt, t);
+  ctx.fillStyle = grain; ctx.fillRect(0, 0, W, H);
+  if (fadeFrom) {
+    fade = Math.min(1, fade + dt / 1.5);
+    ctx.globalAlpha = 1 - fade; ctx.drawImage(fadeFrom, 0, 0, W, H); ctx.globalAlpha = 1;
+    if (fade >= 1) fadeFrom = null;
+  }
+}
+
+// ---------------- menu ----------------
+$('scene').innerHTML = Object.entries(SCENES).map(([k, s]) => `<option value="${k}">${s.name}</option>`).join('');
+$('scene').value = sceneKey; $('auto').checked = auto; remember();
+const go = key => { sceneKey = key; colourIdx = 0; viewSeed = Math.floor(Math.random() * 1e9); $('scene').value = key; remember(); build(true); };
+$('scene').addEventListener('change', e => go(e.target.value));
+$('again').addEventListener('click', () => { viewSeed = Math.floor(Math.random() * 1e9); build(true); });
+$('colours').addEventListener('click', () => { colourIdx++; build(true); });
+$('auto').addEventListener('change', e => { auto = e.target.checked; remember(); });
+$('save').addEventListener('click', () => cv.toBlob(b => {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(b);
+  a.download = `scenery-${sceneKey}-${Date.now()}.png`; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}));
+setInterval(() => { if (!auto) return;
+  const keys = Object.keys(SCENES).filter(k => k !== sceneKey); go(keys[Math.floor(Math.random() * keys.length)]); }, 15 * 60 * 1000);
+// keys: ← → change scene, N new view, C colours
+addEventListener('keydown', e => {
+  const keys = Object.keys(SCENES), i = keys.indexOf(sceneKey);
+  if (e.key === 'ArrowRight') go(keys[(i + 1) % keys.length]);
+  if (e.key === 'ArrowLeft') go(keys[(i - 1 + keys.length) % keys.length]);
+  if (e.key.toLowerCase() === 'n') $('again').click();
+  if (e.key.toLowerCase() === 'c') $('colours').click();
+});
+
+addEventListener('resize', resize);
+resize();
+requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
